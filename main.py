@@ -46,7 +46,10 @@ if MUTE_MODE_DEFAULT not in {"digi", "local", "both"}:
     MUTE_MODE_DEFAULT = "digi"
 OCR_ENABLED = os.getenv("OCR_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 OCR_MAX_FILE_MB = max(1, int(os.getenv("OCR_MAX_FILE_MB", "5")))
-OCR_MAX_FRAMES = min(16, max(1, int(os.getenv("OCR_MAX_FRAMES", "10"))))
+OCR_MAX_FRAMES = min(16, max(1, int(os.getenv("OCR_MAX_FRAMES", "5"))))
+# Keep two OCR workers on small Render instances; bound the total running + pending jobs.
+OCR_WORKERS = max(1, min(4, int(os.getenv("OCR_WORKERS", "2"))))
+OCR_QUEUE_LIMIT = max(OCR_WORKERS, min(64, int(os.getenv("OCR_QUEUE_LIMIT", "32"))))
 BIO_CACHE_TTL_SECONDS = max(0, int(os.getenv("BIO_CACHE_TTL_SECONDS", "60")))
 WARNING_DELETE_SECONDS_DEFAULT = 30
 MUTE_MINUTES_DEFAULT = 60
@@ -72,8 +75,8 @@ app = Flask(__name__)
 bot: Optional[telebot.TeleBot] = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=8) if BOT_TOKEN else None
 store = GuardStore(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 risk_engine = RiskEngine()
-_ocr_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="guard-ocr")
-_ocr_slots = threading.BoundedSemaphore(16)
+_ocr_executor = ThreadPoolExecutor(max_workers=OCR_WORKERS, thread_name_prefix="guard-ocr")
+_ocr_slots = threading.BoundedSemaphore(OCR_QUEUE_LIMIT)
 
 # Supabase is the durable source of truth. Memory is a bounded low-latency cache/fallback.
 _warning_counts: dict[tuple[int, int], int] = defaultdict(int)
@@ -2209,7 +2212,9 @@ def settings_info():
         "supabase_configured": store.enabled,
         "owner_configured": OWNER_ID > 0,
         "risk_engine": "sliding_window_flood_and_duplicate_detection",
-        "ocr_background_workers": 2,
+        "ocr_background_workers": OCR_WORKERS,
+        "ocr_queue_limit": OCR_QUEUE_LIMIT,
+        "ocr_max_frames": OCR_MAX_FRAMES,
         "note": "Use /panel inside a group; /owner in a private chat is owner-only.",
     })
 
