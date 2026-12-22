@@ -227,6 +227,88 @@ class GuardStore:
         )
         return {"events_24h": count_24h, "top_users": top}
 
+
+    # Owner-managed groups and channels. This registry is separate from the
+    # moderation settings table so owner decisions survive bot restarts.
+    def get_bot_setting(self, setting_key: str, default=None):
+        rows, _ = self.table_get(
+            "guard_bot_settings",
+            {"setting_key": f"eq.{setting_key}", "select": "setting_value", "limit": "1"},
+        )
+        if not rows:
+            return default
+        value = rows[0].get("setting_value")
+        if isinstance(value, dict) and "enabled" in value:
+            return value.get("enabled")
+        return value if value is not None else default
+
+    def set_bot_setting(self, setting_key: str, value):
+        self.upsert(
+            "guard_bot_settings",
+            {
+                "setting_key": str(setting_key),
+                "setting_value": {"enabled": bool(value)},
+                "updated_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            },
+            "setting_key",
+        )
+
+    def get_managed_chat(self, chat_id: int) -> Optional[dict]:
+        rows, _ = self.table_get(
+            "guard_chat_registry",
+            {"chat_id": f"eq.{int(chat_id)}", "select": "chat_id,title,chat_type,status,is_allowed,updated_at", "limit": "1"},
+        )
+        return rows[0] if rows else None
+
+    def register_managed_chat(self, chat_id: int, title: str, chat_type: str, status: str = "active"):
+        # Do not include is_allowed in this upsert: existing owner approval is preserved.
+        self.upsert(
+            "guard_chat_registry",
+            {
+                "chat_id": int(chat_id),
+                "title": (title or "")[:200],
+                "chat_type": (chat_type or "unknown")[:32],
+                "status": (status or "active")[:32],
+                "updated_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            },
+            "chat_id",
+        )
+
+    def set_managed_chat_allowed(self, chat_id: int, allowed: bool, title: str = "", chat_type: str = "unknown"):
+        self.upsert(
+            "guard_chat_registry",
+            {
+                "chat_id": int(chat_id),
+                "title": (title or "")[:200],
+                "chat_type": (chat_type or "unknown")[:32],
+                "is_allowed": bool(allowed),
+                "updated_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            },
+            "chat_id",
+        )
+
+    def set_managed_chat_status(self, chat_id: int, status: str):
+        self.upsert(
+            "guard_chat_registry",
+            {
+                "chat_id": int(chat_id),
+                "status": (status or "unknown")[:32],
+                "updated_at": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            },
+            "chat_id",
+        )
+
+    def list_managed_chats(self, limit: int = 50) -> list[dict]:
+        rows, _ = self.table_get(
+            "guard_chat_registry",
+            {
+                "select": "chat_id,title,chat_type,status,is_allowed,updated_at",
+                "order": "updated_at.desc",
+                "limit": str(max(1, min(100, int(limit)))),
+            },
+        )
+        return rows
+
     def owner_groups(self) -> list[dict]:
         rows, _ = self.table_get(
             "guard_groups",

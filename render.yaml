@@ -25,8 +25,12 @@ services:
       - key: OCR_MAX_FILE_MB
         value: "5"
       - key: OCR_MAX_FRAMES
-        value: "8"
+        value: "10"
       - key: BIO_CACHE_TTL_SECONDS
-        value: "30"
+        value: "60"
+      - key: START_MENU_TTL_SECONDS
+        value: "180"
+      - key: AUTO_LEAVE_UNAPPROVED_CHATS
+        value: "0"
       - key: LOG_LEVEL
         value: INFO

@@ -46,10 +46,12 @@ if MUTE_MODE_DEFAULT not in {"digi", "local", "both"}:
     MUTE_MODE_DEFAULT = "digi"
 OCR_ENABLED = os.getenv("OCR_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 OCR_MAX_FILE_MB = max(1, int(os.getenv("OCR_MAX_FILE_MB", "5")))
-OCR_MAX_FRAMES = min(16, max(1, int(os.getenv("OCR_MAX_FRAMES", "8"))))
-BIO_CACHE_TTL_SECONDS = max(0, int(os.getenv("BIO_CACHE_TTL_SECONDS", "30")))
+OCR_MAX_FRAMES = min(16, max(1, int(os.getenv("OCR_MAX_FRAMES", "10"))))
+BIO_CACHE_TTL_SECONDS = max(0, int(os.getenv("BIO_CACHE_TTL_SECONDS", "60")))
 WARNING_DELETE_SECONDS_DEFAULT = 30
 MUTE_MINUTES_DEFAULT = 60
+START_MENU_TTL_SECONDS = max(30, min(900, int(os.getenv("START_MENU_TTL_SECONDS", "180"))))
+AUTO_LEAVE_UNAPPROVED_DEFAULT = os.getenv("AUTO_LEAVE_UNAPPROVED_CHATS", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 WEBHOOK_BASE_URL = (
     os.getenv("WEBHOOK_URL", "").strip()
@@ -128,6 +130,8 @@ _bio_violation_lock = threading.Lock()
 _required_member_cache: dict[tuple[int, int, str], tuple[float, Optional[bool]]] = {}
 _required_member_lock = threading.Lock()
 _threshold_action_lock = threading.Lock()
+_auto_leave_cache = {"value": AUTO_LEAVE_UNAPPROVED_DEFAULT, "loaded_at": 0.0}
+_auto_leave_lock = threading.Lock()
 
 # -----------------------------------------------------------------------------
 # General helpers
@@ -224,7 +228,9 @@ def _ensure_group_recorded(chat_id: int, title: str = "") -> None:
     if chat_id in _known_groups or not store.enabled:
         return
     try:
-        store.record_group_seen(chat_id, title or _group_title(chat_id), _get_settings(chat_id))
+        resolved_title = title or _group_title(chat_id)
+        store.record_group_seen(chat_id, resolved_title, _get_settings(chat_id))
+        store.register_managed_chat(chat_id, resolved_title, "group", "active")
         _known_groups.add(chat_id)
     except Exception as exc:
         logger.warning("Could not persist group %s: %s", chat_id, exc)
@@ -683,29 +689,61 @@ def _get_animation_file_id(message) -> Optional[str]:
             return doc.file_id
     if content_type == "sticker" and getattr(message, "sticker", None):
         return message.sticker.file_id
+    if content_type == "video" and getattr(message, "video", None):
+        return message.video.file_id
     return None
 
 
 def _ocr_pillow_image(image, pytesseract) -> str:
-    """Preprocess small Telegram sticker frames for more readable OCR."""
-    from PIL import ImageOps, ImageFilter
+    """OCR transparent Telegram stickers with light/dark and threshold variants.
+
+    This reads visible lettering only; it is not semantic image recognition.
+    """
+    from PIL import Image, ImageOps, ImageFilter
 
     try:
-        gray = ImageOps.grayscale(image.convert("RGB"))
-        gray = ImageOps.autocontrast(gray)
-        width, height = gray.size
-        scale = 2 if max(width, height) < 700 else 1
+        rgba = image.convert("RGBA")
+        width, height = rgba.size
+        scale = 3 if max(width, height) < 420 else (2 if max(width, height) < 800 else 1)
         if scale > 1:
-            gray = gray.resize((width * scale, height * scale))
-        gray = gray.filter(ImageFilter.SHARPEN)
-        text = pytesseract.image_to_string(
-            gray, lang="fas+eng", config="--oem 1 --psm 6", timeout=4
-        )
-        if not text or not text.strip():
-            text = pytesseract.image_to_string(
-                gray, lang="fas+eng", config="--oem 1 --psm 11", timeout=4
-            )
-        return (text or "").strip()
+            rgba = rgba.resize((width * scale, height * scale))
+
+        recognized: list[str] = []
+        # Transparent stickers are common. Composite against both light and dark
+        # backgrounds so light or dark lettering does not disappear. Use the
+        # faster general OCR pass first and threshold fallback only when needed.
+        for background in ((255, 255, 255, 255), (24, 24, 24, 255)):
+            canvas = Image.new("RGBA", rgba.size, background)
+            canvas.alpha_composite(rgba)
+            gray = ImageOps.autocontrast(ImageOps.grayscale(canvas.convert("RGB")))
+            gray = gray.filter(ImageFilter.SHARPEN)
+            text = ""
+            try:
+                text = pytesseract.image_to_string(
+                    gray, lang="fas+eng", config="--oem 1 --psm 6", timeout=3.0
+                )
+            except Exception as exc:
+                logger.debug("OCR grayscale pass skipped: %s", exc)
+            text = (text or "").strip()
+            if text and text not in recognized:
+                recognized.append(text)
+            if not text:
+                threshold = gray.point(lambda px: 255 if px >= 158 else 0)
+                try:
+                    fallback = pytesseract.image_to_string(
+                        threshold, lang="fas+eng", config="--oem 1 --psm 11", timeout=3.0
+                    )
+                    fallback = (fallback or "").strip()
+                    if fallback and fallback not in recognized:
+                        recognized.append(fallback)
+                    text = fallback
+                except Exception as exc:
+                    logger.debug("OCR threshold fallback skipped: %s", exc)
+            # Most frames are readable on one background. Skip the second OCR
+            # pass when useful text was already found to keep the queue responsive.
+            if len(normalize_text(text or "")[1]) >= 3:
+                break
+        return "\n".join(recognized)
     except Exception as exc:
         logger.debug("OCR image preprocessing failed: %s", exc)
         return ""
@@ -812,7 +850,16 @@ def extract_animation_text(message, max_frames: Optional[int] = None) -> str:
                 except Exception as exc:
                     logger.debug("Animation OCR frame skipped: %s", exc)
 
-        return "\n".join(recognized)
+        # Keep unique OCR outputs while preserving frame order. Several sampled
+        # frames often contain the same caption and need not be re-matched.
+        unique_text: list[str] = []
+        seen_compact: set[str] = set()
+        for item in recognized:
+            compact = normalize_text(item)[1]
+            if compact and compact not in seen_compact:
+                seen_compact.add(compact)
+                unique_text.append(item)
+        return "\n".join(unique_text)
     except FileNotFoundError as exc:
         logger.warning("OCR dependency missing (ffmpeg/Tesseract): %s", exc)
     except Exception as exc:
@@ -907,6 +954,24 @@ def handle_new_members(message) -> None:
     for member in members:
         if getattr(member, "is_bot", False):
             continue
+        # Check a new member's public bio once at join time when Telegram allows
+        # getChat(user_id). Unavailable bios are never assumed to be link-free.
+        if settings.get("bio_link_check"):
+            bio = _get_user_bio(int(member.id))
+            if bio and contains_link(bio):
+                now = time.monotonic()
+                bio_key = (chat_id, int(member.id))
+                with _bio_violation_lock:
+                    last_notice = _bio_violation_times.get(bio_key, 0.0)
+                    should_warn = now - last_notice >= 300
+                    if should_warn:
+                        _bio_violation_times[bio_key] = now
+                if should_warn:
+                    register_violation(
+                        chat_id=chat_id, user=member, reason="وجود لینک در بیو",
+                        message=None, member_is_present=True,
+                    )
+                continue
         if settings.get("required_channel_enabled") and settings.get("required_channel"):
             joined = _required_channel_member(chat_id, int(member.id), settings["required_channel"])
             if joined is False:
@@ -1070,7 +1135,7 @@ def moderate_message(message) -> None:
 
     if settings["media_ocr"]:
         content_type = getattr(message, "content_type", "")
-        if content_type in {"animation", "document", "sticker"} and _get_animation_file_id(message):
+        if content_type in {"animation", "document", "sticker", "video"} and _get_animation_file_id(message):
             _queue_ocr_check(message, settings)
 
 # -----------------------------------------------------------------------------
@@ -1288,9 +1353,240 @@ def _send_allowlist_help(chat_id: int) -> None:
     )
 
 
+def _auto_leave_unapproved_enabled(force_refresh: bool = False) -> bool:
+    now = time.monotonic()
+    with _auto_leave_lock:
+        if not force_refresh and now - _auto_leave_cache["loaded_at"] < 30:
+            return bool(_auto_leave_cache["value"])
+    value = AUTO_LEAVE_UNAPPROVED_DEFAULT
+    if store.enabled:
+        try:
+            value = bool(store.get_bot_setting("auto_leave_unapproved_chats", value))
+        except Exception as exc:
+            logger.warning("Could not read owner chat policy; using configured default: %s", exc)
+    with _auto_leave_lock:
+        _auto_leave_cache["value"] = value
+        _auto_leave_cache["loaded_at"] = now
+    return value
+
+
+def _set_auto_leave_unapproved(enabled: bool) -> None:
+    if store.enabled:
+        store.set_bot_setting("auto_leave_unapproved_chats", bool(enabled))
+    with _auto_leave_lock:
+        _auto_leave_cache["value"] = bool(enabled)
+        _auto_leave_cache["loaded_at"] = time.monotonic()
+
+
+def _resolve_chat_reference(value: str):
+    value = (value or "").strip()
+    if not value:
+        raise ValueError("شناسه گروه/کانال یا @username را وارد کن.")
+    if value.startswith("https://t.me/"):
+        slug = value.rstrip("/").split("/")[-1]
+        if slug.startswith("+") or slug == "joinchat":
+            raise ValueError("لینک دعوت خصوصی برای شناسایی چت کافی نیست؛ Chat ID را وارد کن.")
+        value = "@" + slug.lstrip("@")
+    if value.lstrip("-").isdigit():
+        chat_id = int(value)
+        try:
+            chat = bot.get_chat(chat_id) if bot is not None else None
+        except Exception:
+            chat = None
+        return chat_id, chat
+    if not value.startswith("@"):
+        value = "@" + value
+    if bot is None:
+        raise RuntimeError("ربات در دسترس نیست.")
+    chat = bot.get_chat(value)
+    return int(chat.id), chat
+
+
+def _chat_type_and_title(chat, fallback_title: str = "") -> tuple[str, str]:
+    chat_type = getattr(chat, "type", "unknown") if chat is not None else "unknown"
+    title = (getattr(chat, "title", "") or getattr(chat, "username", "") or fallback_title or "") if chat is not None else fallback_title
+    return str(chat_type), str(title)[:200]
+
+
+def _owner_chat_summary_text() -> str:
+    enabled = _auto_leave_unapproved_enabled(force_refresh=True)
+    rows = store.list_managed_chats(50) if store.enabled else []
+    lines = []
+    for row in rows:
+        chat_id = int(row.get("chat_id", 0))
+        title = html.escape(str(row.get("title") or "بدون عنوان"))
+        kind = html.escape(str(row.get("chat_type") or "unknown"))
+        status = html.escape(str(row.get("status") or "unknown"))
+        allowed = bool(row.get("is_allowed"))
+        badge = "✅ مجاز" if allowed else "⏳ تأییدنشده"
+        lines.append(f"• <b>{title}</b> ({kind})\n  <code>{chat_id}</code> · {status} · {badge}")
+    content = "\n\n".join(lines) if lines else "هنوز گروه یا کانالی ثبت نشده است."
+    return (
+        "👑 <b>مدیریت گروه‌ها و کانال‌های ربات</b>\n"
+        f"🚪 خروج خودکار از چت‌های تأییدنشده: <b>{'فعال' if enabled else 'خاموش'}</b>\n\n"
+        + content
+        + "\n\n<b>دستورها</b>\n"
+        "/keepchat CHAT_ID — نگه‌داشتن گروه/کانال\n"
+        "/leavechat CHAT_ID — خروج فوری\n"
+        "/autoleave on — خروج خودکار از چت‌های تأییدنشده\n"
+        "/autoleave off — غیرفعال‌کردن خروج خودکار\n"
+        "/chats — تازه‌سازی فهرست"
+    )
+
+
+def _send_start_menu(message) -> None:
+    user = message.from_user
+    name = _get_user_name(user)
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("🛡 امکانات ربات", callback_data="startmenu:features"),
+        types.InlineKeyboardButton("📚 راهنما و دستورها", callback_data="startmenu:help"),
+    )
+    markup.add(
+        types.InlineKeyboardButton("🆔 شناسه من", callback_data="startmenu:id"),
+        types.InlineKeyboardButton("📊 وضعیت ربات", callback_data="startmenu:status"),
+    )
+    if _is_owner(user.id):
+        markup.add(types.InlineKeyboardButton("👑 کنسول مالک", callback_data="startmenu:owner"))
+    markup.add(types.InlineKeyboardButton("✖ بستن منو", callback_data="startmenu:close"))
+    text = (
+        f"سلام {name}! 👋\n\n"
+        "به <b>Borhan_SK Group Guard</b> خوش آمدی.\n"
+        "یک دستیار مدیریت گروه با فیلتر هوشمند، ضداسپم، بررسی بیو و OCR متن GIF و استیکر.\n\n"
+        "از منوی زیر قابلیت موردنظرت را انتخاب کن.\n"
+        f"⏳ این منو پس از {START_MENU_TTL_SECONDS // 60 or 1} دقیقه به‌صورت خودکار بسته می‌شود؛ هر زمان هم می‌توانی دکمه بستن را بزنی."
+    )
+    sent = bot.send_message(message.chat.id, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    _schedule_delete(sent.chat.id, sent.message_id, START_MENU_TTL_SECONDS)
+
+
+def _start_menu_page(page: str, user_id: int) -> tuple[str, object]:
+    if page == "features":
+        text = (
+            "🛡️ <b>امکانات Borhan_SK Group Guard</b>\n\n"
+            "• فیلتر توهین بی‌غیرتی/بی‌ناموسی و توهین خانوادگی\n"
+            "• تشخیص لینک بیو در حد اطلاعات قابل‌دسترسی Telegram\n"
+            "• OCR فریم‌های GIF، استیکر WebP، TGS و WebM برای خواندن نوشته\n"
+            "• ضدفلود، ضدپیام تکراری، قفل لینک و رسانه\n"
+            "• اخطار مرحله‌ای؛ در حالت پیش‌فرض اخطار پنجم فرمان «سکوت» را برای Digi Bot می‌فرستد\n"
+            "• خوشامدگویی، خداحافظی، عضویت اجباری و پنل تنظیمات گروه\n\n"
+            "نکته: OCR نوشته داخل تصویر را می‌خواند؛ محتوای تصویری بدون نوشته را از نظر معنایی تشخیص نمی‌دهد."
+        )
+    elif page == "help":
+        text = (
+            "📚 <b>راهنمای سریع</b>\n\n"
+            "/panel — پنل مدیر گروه\n"
+            "/stats — آمار گروه\n"
+            "/warns — تعداد اخطارهای شما\n"
+            "/myid — شناسه تلگرام\n"
+            "/owner — کنسول مالک در PV\n"
+            "/chats — فهرست گروه‌ها/کانال‌های ربات (مالک)\n"
+            "/keepchat ID — تأیید و نگه‌داشتن چت (مالک)\n"
+            "/leavechat ID — خروج از چت (مالک)\n"
+            "/autoleave on|off — سیاست خروج خودکار (مالک)"
+        )
+    elif page == "id":
+        text = f"🆔 شناسه عددی تلگرام شما:\n<code>{int(user_id)}</code>"
+    elif page == "status":
+        text = (
+            "📊 <b>وضعیت سرویس</b>\n"
+            f"ربات: {'✅ آماده' if bot is not None else '❌ تنظیم نشده'}\n"
+            f"Supabase: {'✅ متصل' if store.health() else '⚠️ در دسترس نیست'}\n"
+            f"مالک تنظیم شده: {'✅' if OWNER_ID > 0 else '❌'}\n"
+            "برای جزئیات بیشتر /status را اجرا کن."
+        )
+    elif page == "owner" and _is_owner(user_id):
+        text = (
+            "👑 <b>کنسول مالک Borhan_SK</b>\n\n"
+            f"شناسه مالک: <code>{OWNER_ID}</code>\n"
+            f"Supabase: <b>{'متصل' if store.health() else 'قطع/تنظیم‌نشده'}</b>\n"
+            f"خروج خودکار از چت‌های تأییدنشده: <b>{'فعال' if _auto_leave_unapproved_enabled() else 'خاموش'}</b>\n\n"
+            "دستورهای مدیریت گروه‌ها و کانال‌ها: /chats ، /keepchat ID ، /leavechat ID ، /autoleave on|off\n"
+            "مدیریت مدیرکل: /owner_add_admin ID و /owner_del_admin ID"
+        )
+    else:
+        text = "این بخش در دسترس نیست."
+
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("🏠 منوی اصلی", callback_data="startmenu:home"),
+        types.InlineKeyboardButton("✖ بستن", callback_data="startmenu:close"),
+    )
+    return text, markup
+
+
+def _handle_bot_membership_update(update) -> None:
+    if bot is None:
+        return
+    chat = getattr(update, "chat", None)
+    new_member = getattr(update, "new_chat_member", None)
+    if chat is None or new_member is None:
+        return
+    chat_id = int(chat.id)
+    chat_type, title = _chat_type_and_title(chat)
+    new_status = str(getattr(new_member, "status", "unknown"))
+    is_member = new_status in {"creator", "administrator", "member"} or (
+        new_status == "restricted" and bool(getattr(new_member, "is_member", False))
+    )
+    if is_member:
+        allowed = False
+        if store.enabled:
+            try:
+                existing = store.get_managed_chat(chat_id)
+                allowed = bool(existing and existing.get("is_allowed"))
+                store.register_managed_chat(chat_id, title, chat_type, "active")
+            except Exception as exc:
+                logger.error("Could not save bot membership for %s: %s", chat_id, exc)
+        if _auto_leave_unapproved_enabled() and not allowed:
+            try:
+                bot.leave_chat(chat_id)
+                if store.enabled:
+                    store.set_managed_chat_status(chat_id, "left_auto_unapproved")
+                if OWNER_ID > 0:
+                    bot.send_message(
+                        OWNER_ID,
+                        "🚪 ربات به چتی اضافه شد که در فهرست مجاز نبود و طبق سیاست خروج خودکار آن را ترک کرد.\n"
+                        f"عنوان: <b>{html.escape(title or 'بدون عنوان')}</b>\n"
+                        f"نوع: <code>{html.escape(chat_type)}</code>\n"
+                        f"شناسه: <code>{chat_id}</code>\n\n"
+                        "برای نگه‌داشتن آن، قبل از افزودن ربات از /keepchat استفاده کن.",
+                        parse_mode="HTML",
+                    )
+                logger.info("Auto-left unapproved chat %s (%s)", chat_id, title)
+            except Exception as exc:
+                logger.warning("Could not auto-leave unapproved chat %s: %s", chat_id, exc)
+                if OWNER_ID > 0:
+                    try:
+                        bot.send_message(OWNER_ID, f"⚠️ خروج خودکار از چت {chat_id} ناموفق بود: {html.escape(str(exc)[:180])}", parse_mode="HTML")
+                    except Exception:
+                        pass
+        else:
+            logger.info("Bot joined chat %s (%s); approved=%s", chat_id, title, allowed)
+            if OWNER_ID > 0:
+                try:
+                    bot.send_message(OWNER_ID, f"➕ ربات به چت جدید اضافه شد:\n<b>{html.escape(title or 'بدون عنوان')}</b>\nنوع: <code>{html.escape(chat_type)}</code>\nشناسه: <code>{chat_id}</code>\nتأییدشده: <b>{'بله' if allowed else 'خیر'}</b>\nبرای نگه‌داشتن: <code>/keepchat {chat_id}</code>\nبرای خروج: <code>/leavechat {chat_id}</code>", parse_mode="HTML")
+                except Exception:
+                    pass
+    else:
+        if store.enabled:
+            try:
+                store.register_managed_chat(chat_id, title, chat_type, "left")
+                store.set_managed_chat_status(chat_id, "left" if new_status == "left" else new_status)
+            except Exception as exc:
+                logger.warning("Could not save bot left status for %s: %s", chat_id, exc)
+        logger.info("Bot membership changed in %s to %s", chat_id, new_status)
+
+
 if bot is not None:
 
-    @bot.message_handler(commands=["start", "help", "rules"])
+    @bot.message_handler(commands=["start"])
+    def command_start(message):
+        if getattr(message.chat, "type", "") == "private":
+            _send_start_menu(message)
+        else:
+            bot.reply_to(message, "سلام! 👋 برای راهنما /help و برای تنظیمات گروه /panel را بزن.")
+
+    @bot.message_handler(commands=["help", "rules"])
     def command_help(message):
         text = (
             "🛡️ <b>گارد مدیریت گروه</b>\n"
@@ -1498,7 +1794,8 @@ if bot is not None:
             f"💾 Supabase: <b>{'متصل' if store.health(force=True) else 'قطع'}</b>\n"
             f"👥 گروه‌های ثبت‌شده: <b>{len(groups)}</b>\n\n"
             + ("\n".join(rows) if rows else "هنوز گروهی ثبت نشده است.")
-            + "\n\nمدیریت مدیرکل: /owner_add_admin ID و /owner_del_admin ID"
+            + "\n\nمدیریت گروه/کانال: /chats ، /keepchat ID ، /leavechat ID ، /autoleave on|off"
+            + "\nمدیریت مدیرکل: /owner_add_admin ID و /owner_del_admin ID"
         )
         bot.send_message(message.chat.id, text, parse_mode="HTML", disable_web_page_preview=True)
 
@@ -1524,6 +1821,83 @@ if bot is not None:
         except Exception as exc:
             logger.exception("Owner admin management failed")
             bot.reply_to(message, f"❌ ذخیره تغییر انجام نشد: {html.escape(str(exc)[:180])}", parse_mode="HTML")
+
+    @bot.message_handler(commands=["chats"])
+    def command_owner_chats(message):
+        if message.chat.type != "private" or not _is_owner(message.from_user.id):
+            bot.reply_to(message, "⛔ فقط مالک اصلی در گفتگوی خصوصی می‌تواند فهرست چت‌ها را ببیند.")
+            return
+        try:
+            bot.send_message(message.chat.id, _owner_chat_summary_text(), parse_mode="HTML", disable_web_page_preview=True)
+        except Exception as exc:
+            logger.exception("Owner chat list failed")
+            bot.reply_to(message, f"❌ فهرست چت‌ها در دسترس نیست: {html.escape(str(exc)[:180])}", parse_mode="HTML")
+
+    @bot.message_handler(commands=["keepchat", "leavechat"])
+    def command_owner_chat_action(message):
+        if message.chat.type != "private" or not _is_owner(message.from_user.id):
+            bot.reply_to(message, "⛔ فقط مالک اصلی در گفتگوی خصوصی می‌تواند این کار را انجام دهد.")
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) != 2:
+            bot.reply_to(message, "شناسه عددی یا @username را وارد کن. مثال: /keepchat -1001234567890", parse_mode="HTML")
+            return
+        try:
+            chat_id, chat = _resolve_chat_reference(parts[1])
+            chat_type, title = _chat_type_and_title(chat)
+            if parts[0].split("@")[0] == "/keepchat":
+                if not store.enabled:
+                    raise RuntimeError("برای ذخیره فهرست مجاز، Supabase باید تنظیم باشد.")
+                store.register_managed_chat(chat_id, title, chat_type, "active")
+                store.set_managed_chat_allowed(chat_id, True, title, chat_type)
+                bot.reply_to(message, f"✅ این چت در فهرست مجاز ثبت شد و ربات در آن می‌ماند.\n{html.escape(title or 'بدون عنوان')}\n<code>{chat_id}</code>", parse_mode="HTML")
+            else:
+                if bot is None:
+                    raise RuntimeError("ربات راه‌اندازی نشده است.")
+                left = bot.leave_chat(chat_id)
+                if store.enabled:
+                    store.register_managed_chat(chat_id, title, chat_type, "left")
+                    store.set_managed_chat_allowed(chat_id, False, title, chat_type)
+                    store.set_managed_chat_status(chat_id, "left_by_owner")
+                bot.reply_to(message, "✅ ربات از چت خارج شد." if left else "⚠️ تلگرام خروج را تأیید نکرد.")
+        except Exception as exc:
+            logger.exception("Owner chat action failed")
+            bot.reply_to(message, f"❌ عملیات انجام نشد: {html.escape(str(exc)[:220])}", parse_mode="HTML")
+
+    @bot.message_handler(commands=["autoleave"])
+    def command_owner_auto_leave(message):
+        if message.chat.type != "private" or not _is_owner(message.from_user.id):
+            bot.reply_to(message, "⛔ فقط مالک اصلی در گفتگوی خصوصی می‌تواند سیاست خروج خودکار را تغییر دهد.")
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) != 2 or parts[1].strip().lower() not in {"on", "off", "فعال", "خاموش"}:
+            bot.reply_to(message, "استفاده: /autoleave on یا /autoleave off")
+            return
+        enabled = parts[1].strip().lower() in {"on", "فعال"}
+        try:
+            if not store.enabled:
+                raise RuntimeError("برای ذخیره دائمی سیاست، Supabase باید تنظیم باشد.")
+            _set_auto_leave_unapproved(enabled)
+            left_count = 0
+            if enabled:
+                for row in store.list_managed_chats(100):
+                    if row.get("status") != "active" or bool(row.get("is_allowed")):
+                        continue
+                    chat_id = int(row.get("chat_id", 0))
+                    if not chat_id:
+                        continue
+                    try:
+                        if bot.leave_chat(chat_id):
+                            store.set_managed_chat_status(chat_id, "left_auto_unapproved")
+                            left_count += 1
+                    except Exception as leave_exc:
+                        logger.warning("Auto-leave sweep failed for %s: %s", chat_id, leave_exc)
+            status_text = "فعال" if enabled else "خاموش"
+            extra = f"\n🚪 ربات از {left_count} چت تأییدنشده خارج شد." if enabled else ""
+            bot.reply_to(message, f"✅ خروج خودکار {status_text} شد.{extra}\nچت‌هایی که با /keepchat تأیید شده‌اند حفظ می‌شوند.")
+        except Exception as exc:
+            logger.exception("Auto-leave policy update failed")
+            bot.reply_to(message, f"❌ تغییر سیاست انجام نشد: {html.escape(str(exc)[:220])}", parse_mode="HTML")
 
     @bot.message_handler(commands=["setrequired", "unsetrequired", "setwelcome", "setgoodbye"])
     def command_group_text_settings(message):
@@ -1699,6 +2073,57 @@ if bot is not None:
             logger.debug("Could not refresh panel message: %s", exc)
         bot.answer_callback_query(call.id, "تنظیمات ذخیره شد.")
 
+    @bot.callback_query_handler(func=lambda call: bool(call.data and call.data.startswith("startmenu:")))
+    def start_menu_callback(call):
+        if call.message is None or getattr(call.message.chat, "type", "") != "private":
+            bot.answer_callback_query(call.id, "این منو فقط در گفتگوی خصوصی قابل استفاده است.", show_alert=True)
+            return
+        action = call.data.split(":", 1)[1]
+        if action == "close":
+            try:
+                bot.delete_message(call.message.chat.id, call.message.message_id)
+            except Exception:
+                pass
+            bot.answer_callback_query(call.id, "منو بسته شد.")
+            return
+        if action == "home":
+            user = call.from_user
+            markup = types.InlineKeyboardMarkup(row_width=2)
+            markup.add(
+                types.InlineKeyboardButton("🛡 امکانات ربات", callback_data="startmenu:features"),
+                types.InlineKeyboardButton("📚 راهنما و دستورها", callback_data="startmenu:help"),
+            )
+            markup.add(
+                types.InlineKeyboardButton("🆔 شناسه من", callback_data="startmenu:id"),
+                types.InlineKeyboardButton("📊 وضعیت ربات", callback_data="startmenu:status"),
+            )
+            if _is_owner(user.id):
+                markup.add(types.InlineKeyboardButton("👑 کنسول مالک", callback_data="startmenu:owner"))
+            markup.add(types.InlineKeyboardButton("✖ بستن منو", callback_data="startmenu:close"))
+            text = (
+                f"سلام {_get_user_name(user)}! 👋\n\n"
+                "به <b>Borhan_SK Group Guard</b> خوش آمدی.\n"
+                "از منوی زیر برای مشاهده امکانات، راهنما و وضعیت ربات استفاده کن.\n"
+                f"⏳ بسته‌شدن خودکار پس از {START_MENU_TTL_SECONDS // 60 or 1} دقیقه."
+            )
+        else:
+            if action == "owner" and not _is_owner(call.from_user.id):
+                bot.answer_callback_query(call.id, "فقط مالک اصلی اجازه دسترسی دارد.", show_alert=True)
+                return
+            text, markup = _start_menu_page(action, int(call.from_user.id))
+        try:
+            bot.edit_message_text(
+                text, call.message.chat.id, call.message.message_id,
+                parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.debug("Start menu update failed: %s", exc)
+        bot.answer_callback_query(call.id)
+
+    @bot.my_chat_member_handler()
+    def bot_membership_changed(update):
+        _handle_bot_membership_update(update)
+
     @bot.message_handler(content_types=[
         "text", "animation", "audio", "document", "photo", "sticker", "video",
         "video_note", "voice", "contact", "location", "venue", "poll", "dice",
@@ -1766,6 +2191,13 @@ def health():
     return jsonify({"status": "ok", "bot_configured": bot is not None, "supabase_configured": store.enabled, "supabase_healthy": store.health()})
 
 
+@app.route("/ping", methods=["GET", "HEAD"])
+def keepalive_ping():
+    # Use an external monitor (not an internal self-ping) to keep Render Free
+    # receiving inbound traffic. This route deliberately avoids Supabase calls.
+    return jsonify({"status": "alive", "service": "borhan-sk-group-guard"}), 200
+
+
 @app.get("/settings")
 def settings_info():
     return jsonify({
@@ -1820,7 +2252,7 @@ def configure_webhook() -> None:
         result = bot.set_webhook(
             url=webhook_url,
             secret_token=WEBHOOK_SECRET,
-            allowed_updates=["message", "edited_message", "callback_query", "chat_join_request"],
+            allowed_updates=["message", "edited_message", "callback_query", "chat_join_request", "my_chat_member"],
             drop_pending_updates=False,
         )
         logger.info("Guard webhook configured: %s", result)
@@ -1829,6 +2261,24 @@ def configure_webhook() -> None:
 
 
 configure_webhook()
+
+if bot is not None:
+    try:
+        bot.set_my_commands([
+            types.BotCommand("start", "شروع و منوی اصلی"),
+            types.BotCommand("help", "راهنما و امکانات"),
+            types.BotCommand("panel", "پنل مدیریت گروه"),
+            types.BotCommand("stats", "آمار گروه"),
+            types.BotCommand("warns", "اخطارهای من"),
+            types.BotCommand("myid", "شناسه عددی من"),
+            types.BotCommand("owner", "کنسول مالک"),
+            types.BotCommand("chats", "مدیریت گروه‌ها و کانال‌ها"),
+            types.BotCommand("keepchat", "تأیید گروه/کانال (مالک)"),
+            types.BotCommand("leavechat", "خروج از گروه/کانال (مالک)"),
+            types.BotCommand("autoleave", "سیاست خروج خودکار (مالک)"),
+        ])
+    except Exception as exc:
+        logger.warning("Could not set Telegram command menu: %s", exc)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)

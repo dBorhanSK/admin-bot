@@ -10,6 +10,7 @@ class ModerationTests(unittest.TestCase):
             "تو بی غیرتی", "بی‌غیرت", "بیغیرتی", "بی ناموس", "بی‌ناموسی",
             "غیرت نداری", "غیرتت نیست", "بیییغییررت", "بی غیرتا",
             "بی.غیرت", "ب ی غ ی ر ت", "بی‌غیرته",
+            "بی قیرت", "بغیرت", "بیغرت", "بینامس", "BIGHEY RAT", "binamoos",
         )
         for phrase in phrases:
             with self.subTest(phrase=phrase):
@@ -24,7 +25,7 @@ class ModerationTests(unittest.TestCase):
                 self.assertIsNone(detect_prohibited(phrase))
 
     def test_lone_be_prefix_is_not_flagged(self):
-        for phrase in ("بی", "بی تو", "بی نظیر", "بی دلیل", "بدون مشکل", "بیرون خانه"):
+        for phrase in ("بی", "بی تو", "بی نظیر", "بی دلیل", "بدون مشکل", "بیرون خانه", "بی‌قیمت"):
             with self.subTest(phrase=phrase):
                 self.assertIsNone(detect_prohibited(phrase))
 
