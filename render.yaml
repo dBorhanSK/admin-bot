@@ -25,7 +25,11 @@ services:
       - key: OCR_MAX_FILE_MB
         value: "5"
       - key: OCR_MAX_FRAMES
-        value: "10"
+        value: "5"
+      - key: OCR_WORKERS
+        value: "2"
+      - key: OCR_QUEUE_LIMIT
+        value: "32"
       - key: BIO_CACHE_TTL_SECONDS
         value: "60"
       - key: START_MENU_TTL_SECONDS
