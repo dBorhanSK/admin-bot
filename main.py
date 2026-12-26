@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import requests
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -2266,6 +2267,23 @@ def configure_webhook() -> None:
 
 
 configure_webhook()
+
+
+def keepalive() -> None:
+    """Ping the service's lightweight public endpoint every 9 minutes, like NimaBot."""
+    while True:
+        time.sleep(540)
+        try:
+            requests.get(f"{WEBHOOK_BASE_URL}/ping", timeout=20)
+        except Exception as exc:
+            logger.warning("Keep-alive ping failed: %s", exc)
+
+
+# Render Free services can spin down after 15 minutes without inbound traffic.
+# This optional self-ping follows NimaBot's 540-second keep-alive interval.
+if WEBHOOK_BASE_URL and os.getenv("KEEPALIVE", "1").strip().lower() not in {"0", "false", "no", "off"}:
+    threading.Thread(target=keepalive, name="render-keepalive", daemon=True).start()
+
 
 if bot is not None:
     try:

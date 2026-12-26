@@ -38,3 +38,5 @@ services:
         value: "0"
       - key: LOG_LEVEL
         value: INFO
+      - key: KEEPALIVE
+        value: "1"
